@@ -1,0 +1,266 @@
+<!DOCTYPE html>
+<html lang="hi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Robot ka Dimag</title>
+<style>
+:root{--bg:#0e1a2b;--panel:#16263d;--ink:#e8eef7;--mute:#8fa3bd;--accent:#ffb703;--me:#233a5c;--bot:#1d3a34;--err:#ff7b72}
+*{box-sizing:border-box}
+html,body{height:100%;margin:0}
+body{background:var(--bg);color:var(--ink);font:16px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;display:flex;flex-direction:column;max-width:560px;margin:0 auto;padding:12px}
+h1{font-size:1.15rem;margin:4px 0 10px;font-weight:600}
+.key{display:flex;gap:8px;margin-bottom:10px}
+input{flex:1;min-width:0;background:var(--panel);border:1px solid #2a4468;color:var(--ink);border-radius:10px;padding:10px 12px;font:inherit}
+button{font:inherit;border:0;border-radius:10px;padding:10px 14px;cursor:pointer;background:#2a4468;color:var(--ink)}
+button:focus-visible,input:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+#log{flex:1;overflow-y:auto;display:flex;flex-direction:column;gap:8px;padding:4px 0}
+.m{padding:9px 12px;border-radius:12px;max-width:85%;word-wrap:break-word}
+.me{background:var(--me);align-self:flex-end}
+.bot{background:var(--bot);align-self:flex-start}
+.err{color:var(--err);align-self:center;font-size:.9rem}
+.move{display:inline-block;margin-top:6px;padding:2px 10px;border-radius:99px;background:var(--accent);color:#1a1200;font-size:.85rem;font-weight:600}
+.bar{display:flex;gap:8px;align-items:center;padding-top:10px}
+#mic{width:64px;height:64px;border-radius:50%;background:var(--accent);color:#1a1200;font-size:1.6rem;padding:0;flex:none}
+#mic.on{background:var(--err);color:#fff}
+#vid{display:none;width:100%;max-height:28vh;object-fit:cover;border-radius:12px;margin-top:8px;background:#000}
+#cam{width:44px;height:44px;padding:0;border-radius:50%;flex:none;font-size:1.2rem}
+#cam.on{background:var(--accent);color:#1a1200}
+#robot.on{background:#2e7d4f}
+#stop{background:#c0392b;color:#fff;font-weight:700}
+#status{color:var(--mute);font-size:.85rem;min-height:1.2em;margin-top:6px}
+</style>
+</head>
+<body>
+<h1>Robot ka Dimag</h1>
+<div class="key">
+  <input id="key" type="password" placeholder="Gemini API key yahan daalo" autocomplete="off">
+  <button id="save">Save</button>
+  <button id="lang" aria-label="Bolne ki bhasha badlo">हिं</button>
+</div>
+<div class="key">
+  <button id="robot">🔌 Connect Robot</button>
+  <button id="stop">⛔ STOP</button>
+</div>
+<div id="log"><div class="m bot">Namaste! Mic dabao aur mujhse baat karo.</div></div>
+<div id="status"></div>
+<video id="vid" playsinline muted></video><canvas id="cv" hidden></canvas>
+<div class="bar">
+  <button id="mic" aria-label="Bolna shuru karo">🎤</button>
+  <button id="cam" aria-label="Camera on ya off">📷</button>
+  <input id="txt" placeholder="Ya yahan type karo" enterkeyhint="send">
+  <button id="send">Bhejo</button>
+</div>
+
+<script>
+var MODELS = ["gemini-flash-lite-latest","gemini-flash-latest"];
+var TURN90 = 600; // ms for a 90 degree turn: apne robot par test karke badal lena
+var SYSTEM = "You are a small friendly wheeled desk robot with a gripper arm. The owner may speak English, Hindi or Hinglish; you ALWAYS reply in simple casual English, max 15 words. When an image is attached, it is what your camera sees right now: answer from it. Output only JSON: {\"say\":\"reply\",\"actions\":[{\"do\":\"forward\",\"ms\":800}]}. Allowed do values: forward, back, left, right (turn in place), arm_up, arm_down, grip_open, grip_close, wait. ms is milliseconds from 200 to 3000. A 90 degree turn is about "+TURN90+" ms, a full 360 spin is about "+(TURN90*4)+" ms. A small forward step is about 800 ms. Use at most 8 actions. If the owner is only chatting or asking a question, use an empty actions list. Be careful: never invent long or risky moves.";
+var $ = function(id){return document.getElementById(id)};
+var log=$("log"), statusEl=$("status"), keyEl=$("key"), mic=$("mic"), txt=$("txt");
+var useThink=true, convo=[], listening=false, rec=null;
+
+try{ var k=localStorage.getItem("gkey"); if(k) keyEl.value=k; }catch(e){}
+$("save").onclick=function(){
+  try{ localStorage.setItem("gkey", keyEl.value.trim()); statusEl.textContent="Key save ho gayi."; }
+  catch(e){ statusEl.textContent="Key is session ke liye rakhi hai."; }
+};
+
+function add(cls, text, move){
+  var d=document.createElement("div"); d.className="m "+cls; d.textContent=text;
+  if(move && move!=="none"){
+    var c=document.createElement("div"); c.className="move"; c.textContent="Chalo: "+move; d.appendChild(c);
+  }
+  log.appendChild(d); log.scrollTop=log.scrollHeight;
+}
+function err(t){ var d=document.createElement("div"); d.className="m err"; d.textContent=t; log.appendChild(d); log.scrollTop=log.scrollHeight; }
+
+var voices=[];
+function loadVoices(){ try{ voices=speechSynthesis.getVoices()||[]; }catch(e){} }
+loadVoices();
+try{ speechSynthesis.onvoiceschanged=loadVoices; }catch(e){}
+function pickVoice(lang){
+  var pre=(lang==="en")?"en":"hi";
+  var list=voices.filter(function(v){ return v.lang && v.lang.toLowerCase().indexOf(pre)===0; });
+  if(lang==="en"){
+    var inn=list.filter(function(v){return v.lang.toLowerCase().indexOf("en-in")===0});
+    if(inn.length) list=inn;
+  }
+  var g=list.filter(function(v){ return /google/i.test(v.name); });
+  return (g[0]||list[0]||null);
+}
+function speak(out){
+  if(!out) return;
+  try{
+    speechSynthesis.cancel();
+    loadVoices();
+    var lang=(out.lang==="hi")?"hi":"en";
+    var text=out.speak||out.say||"";
+    var v=pickVoice(lang);
+    if(lang==="hi" && !v){
+      // Hindi voice not installed: read the Roman version with an Indian English voice
+      v=pickVoice("en");
+      text=out.roman||out.say||text;
+      statusEl.textContent="Hindi awaaz install nahi hai, English awaaz se bol raha hoon.";
+    }
+    if(!text) return;
+    var u=new SpeechSynthesisUtterance(text);
+    if(v){ u.voice=v; u.lang=v.lang; } else { u.lang=(lang==="en")?"en-IN":"hi-IN"; }
+    u.rate=0.95; u.pitch=1;
+    u.onerror=function(e){ statusEl.textContent="Awaaz dikkat: "+e.error; };
+    speechSynthesis.speak(u);
+  }catch(e){ statusEl.textContent="Awaaz dikkat: "+e.message; }
+}
+
+async function ask(userText){
+  var key=keyEl.value.trim();
+  if(!key){ err("Pehle upar API key daal kar Save dabao."); return; }
+  add("me", userText);
+  if(/^\s*(stop|ruko|ruk|ruk ja|ruk jao|rukja)\s*[.!]*\s*$/i.test(userText)){
+    runId++; sendRobot("stop"); add("bot","Stopped."); return;
+  }
+  convo.push({role:"user", parts:[{text:userText}]});
+  convo=convo.slice(-6);
+  while(convo.length && convo[0].role!=="user") convo.shift();
+  var img=snap();
+  statusEl.textContent="Soch raha hoon...";
+  try{
+    function withImage(){
+      var c=convo.slice();
+      if(img){ var last=c.pop(); c.push({role:"user",parts:[{inline_data:{mime_type:"image/jpeg",data:img}},{text:last.parts[0].text}]}); }
+      return c;
+    }
+    function makeBody(){
+      var gc={responseMimeType:"application/json",maxOutputTokens:300,temperature:0.7};
+      if(useThink) gc.thinkingConfig={thinkingBudget:0};
+      return JSON.stringify({systemInstruction:{parts:[{text:SYSTEM}]},contents:withImage(),generationConfig:gc});
+    }
+    var data=null, lastMsg="";
+    for(var round=0; round<3 && !data; round++){
+      for(var i=0; i<MODELS.length && !data; i++){
+        var r=await fetch("https://generativelanguage.googleapis.com/v1beta/models/"+MODELS[i]+":generateContent",{
+          method:"POST",
+          headers:{"Content-Type":"application/json","x-goog-api-key":key},
+          body:makeBody()
+        });
+        var d=await r.json();
+        if(r.ok){ data=d; }
+        else{
+          lastMsg=(d.error&&d.error.message)||("Error "+r.status);
+          if(r.status===400 && useThink){ useThink=false; i--; continue; }
+          if([503,429,500,404].indexOf(r.status)<0){ throw new Error(lastMsg); }
+        }
+      }
+      if(!data){ statusEl.textContent="Model busy hai, dobara koshish..."; await new Promise(function(ok){setTimeout(ok,600)}); }
+    }
+    if(!data){ throw new Error(lastMsg); }
+    var raw=data.candidates[0].content.parts.map(function(p){return p.text||""}).join("");
+    var out; try{ out=JSON.parse(raw.replace(/```json|```/g,"").trim()); }catch(e){ out={say:raw,move:"none"}; }
+    convo.push({role:"model", parts:[{text:raw}]});
+    var acts=Array.isArray(out.actions)?out.actions:[];
+    if(!out.actions && out.move && out.move!=="none") acts=[{"do":out.move,"ms":800}];
+    var chip=acts.map(function(x){ return x["do"]+(x.ms?" "+x.ms+"ms":""); }).join(" → ");
+    add("bot", out.say||"...", chip);
+    speak(out);
+    if(acts.length){
+      if(robotChar){ runActions(acts); }
+      else{ statusEl.textContent="Robot jura nahi hai, upar Connect Robot dabao."; }
+    }
+    if(statusEl.textContent==="Soch raha hoon..." || statusEl.textContent.indexOf("busy")>=0) statusEl.textContent="";
+  }catch(e){
+    convo.pop();
+    statusEl.textContent="";
+    err("Dikkat: "+e.message);
+  }
+}
+
+var SVC="4fafc201-1fb5-459e-8fcc-c5c9c331914b", CHR="beb5483e-36e1-4688-b7f5-ea07361b26a8";
+var robotChar=null, sendChain=Promise.resolve(), runId=0;
+var CMD={forward:"move forward",back:"move back",left:"move left",right:"move right",arm_up:"arm up",arm_down:"arm down",grip_open:"arm open",grip_close:"arm close"};
+function sleep(ms){ return new Promise(function(ok){setTimeout(ok,ms)}); }
+$("robot").onclick=async function(){
+  if(!navigator.bluetooth){ statusEl.textContent="Is browser mein Bluetooth nahi chalta. Android Chrome use karo."; return; }
+  try{
+    var dev=await navigator.bluetooth.requestDevice({filters:[{name:"DeskBot"}],optionalServices:[SVC]});
+    dev.addEventListener("gattserverdisconnected",function(){
+      robotChar=null; $("robot").textContent="🔌 Connect Robot"; $("robot").classList.remove("on");
+      statusEl.textContent="Robot disconnect ho gaya.";
+    });
+    var srv=await dev.gatt.connect();
+    var svc=await srv.getPrimaryService(SVC);
+    robotChar=await svc.getCharacteristic(CHR);
+    $("robot").textContent="✅ Robot jud gaya"; $("robot").classList.add("on");
+    statusEl.textContent="Robot se jud gaye.";
+  }catch(e){ statusEl.textContent="Bluetooth dikkat: "+(e.message||e.name); }
+};
+function sendRobot(cmd){
+  if(!robotChar) return Promise.resolve(false);
+  sendChain=sendChain.then(function(){
+    var data=new TextEncoder().encode(cmd);
+    return robotChar.writeValueWithoutResponse ? robotChar.writeValueWithoutResponse(data) : robotChar.writeValue(data);
+  }).then(function(){return true},function(e){ statusEl.textContent="Robot dikkat: "+e.message; return false; });
+  return sendChain;
+}
+async function runActions(list){
+  var id=++runId, steps=list.slice(0,8);
+  for(var i=0;i<steps.length;i++){
+    if(id!==runId) return;
+    var a=steps[i], ms=Math.max(100,Math.min(3000,parseInt(a.ms)||800));
+    if(a["do"]==="wait"){ await sleep(ms); continue; }
+    var c=CMD[a["do"]]; if(!c) continue;
+    await sendRobot(c+" "+ms);
+    await sleep(ms+200);
+  }
+}
+$("stop").onclick=function(){
+  runId++; sendRobot("stop");
+  try{ speechSynthesis.cancel(); }catch(e){}
+  statusEl.textContent="Robot ruk gaya.";
+};
+var camOn=false, camStream=null, vid=$("vid"), cv=$("cv");
+$("cam").onclick=async function(){
+  if(camOn){
+    camStream.getTracks().forEach(function(t){t.stop()});
+    vid.style.display="none"; camOn=false; $("cam").classList.remove("on");
+    statusEl.textContent="Camera band."; return;
+  }
+  try{
+    camStream=await navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:"environment"}},audio:false});
+    vid.srcObject=camStream; await vid.play();
+    vid.style.display="block"; camOn=true; $("cam").classList.add("on");
+    statusEl.textContent="Camera on. Ab poochho: what do you see?";
+  }catch(e){ statusEl.textContent="Camera dikkat: "+(e.name||e.message); }
+};
+function snap(){
+  if(!camOn || !vid.videoWidth) return null;
+  var w=Math.min(640,vid.videoWidth), h=Math.round(vid.videoHeight*w/vid.videoWidth);
+  cv.width=w; cv.height=h; cv.getContext("2d").drawImage(vid,0,0,w,h);
+  return cv.toDataURL("image/jpeg",0.7).split(",")[1];
+}
+var SR=window.SpeechRecognition||window.webkitSpeechRecognition;
+if(SR){
+  rec=new SR(); rec.lang="hi-IN"; rec.interimResults=false; rec.continuous=false;
+  rec.onresult=function(e){ var t=e.results[0][0].transcript; if(t) ask(t); };
+  rec.onend=function(){ listening=false; mic.classList.remove("on"); if(!statusEl.textContent) statusEl.textContent=""; };
+  rec.onerror=function(e){ statusEl.textContent="Mic dikkat: "+e.error; };
+}else{
+  mic.disabled=true; statusEl.textContent="Is browser mein mic nahi chalta, Chrome use karo. Type karke bhi chal sakta hai.";
+}
+$("lang").onclick=function(){
+  if(!rec) return;
+  var en=(rec.lang==="hi-IN");
+  rec.lang=en?"en-IN":"hi-IN";
+  $("lang").textContent=en?"EN":"हिं";
+  statusEl.textContent=en?"Ab English mein bolo.":"Ab Hindi mein bolo.";
+};
+mic.onclick=function(){
+  if(!rec) return;
+  if(listening){ rec.stop(); return; }
+  try{ speechSynthesis.cancel(); rec.start(); listening=true; mic.classList.add("on"); statusEl.textContent="Sun raha hoon..."; }catch(e){}
+};
+function sendTyped(){ var t=txt.value.trim(); if(t){ txt.value=""; ask(t); } }
+$("send").onclick=sendTyped;
+txt.addEventListener("keydown",function(e){ if(e.key==="Enter") sendTyped(); });
+</script>
+</body>
+</html>
